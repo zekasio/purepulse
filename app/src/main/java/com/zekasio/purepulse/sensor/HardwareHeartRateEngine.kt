@@ -16,7 +16,7 @@ import kotlin.math.roundToInt
 
 /**
  * Interfaces with dedicated heart rate hardware (Samsung Galaxy S10+ rear HRM,
- * standard Android TYPE_HEART_RATE / TYPE_HEART_BEAT, and OEM raw HRM sensors).
+ * MAX86915 optical sensors, standard Android TYPE_HEART_RATE / TYPE_HEART_BEAT).
  */
 class HardwareHeartRateEngine(
     private val context: Context,
@@ -26,7 +26,8 @@ class HardwareHeartRateEngine(
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private var onUpdate: ((ProcessorSnapshot, String) -> Unit)? = null
     private var activeSensors: List<Sensor> = emptyList()
-    private var lastAccuracy = SensorManager.SENSOR_STATUS_NO_CONTACT
+    private var primaryOpticalSensorType: Int? = null
+    private var lastAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
 
     fun hasBodySensorsPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
@@ -42,13 +43,17 @@ class HardwareHeartRateEngine(
             val typeLower = sensor.stringType.lowercase()
             val isHeartType = sensor.type == Sensor.TYPE_HEART_RATE ||
                 sensor.type == Sensor.TYPE_HEART_BEAT ||
+                sensor.type in SAMSUNG_HRM_OPTICAL_PRIORITY ||
                 sensor.type in SAMSUNG_HRM_RAW_TYPES
             val isHrmName = (nameLower.contains("hrm") ||
                 nameLower.contains("heart") ||
                 typeLower.contains("heart") ||
                 typeLower.contains("hrm")) &&
                 !nameLower.contains("step") &&
-                !nameLower.contains("gesture")
+                !nameLower.contains("gesture") &&
+                !nameLower.contains("svc led") &&
+                !nameLower.contains("prox") &&
+                !nameLower.contains("als")
             isHeartType || isHrmName
         }.distinctBy { "${it.type}_${it.name}" }
     }
@@ -74,13 +79,33 @@ class HardwareHeartRateEngine(
         this.onUpdate = onUpdate
         this.lastAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
 
-        // Register heart_rate, heart_beat, and any raw HRM PPG streams
+        val toRegister = mutableListOf<Sensor>()
+
+        // Standard Android heart sensors
+        sensors.firstOrNull { it.type == Sensor.TYPE_HEART_RATE }?.let { toRegister.add(it) }
+        sensors.firstOrNull { it.type == Sensor.TYPE_HEART_BEAT }?.let { toRegister.add(it) }
+
+        // Pick ONE primary optical PPG channel so multiple LEDs don't mix baselines
+        val opticalCandidates = sensors.filter {
+            it.type != Sensor.TYPE_HEART_RATE && it.type != Sensor.TYPE_HEART_BEAT
+        }
+        val chosenOptical = SAMSUNG_HRM_OPTICAL_PRIORITY
+            .firstNotNullOfOrNull { prioType -> opticalCandidates.firstOrNull { it.type == prioType } }
+            ?: opticalCandidates.firstOrNull()
+
+        if (chosenOptical != null) {
+            primaryOpticalSensorType = chosenOptical.type
+            toRegister.add(chosenOptical)
+        } else {
+            primaryOpticalSensorType = null
+        }
+
         val registered = mutableListOf<Sensor>()
-        for (sensor in sensors) {
-            val delay = if (sensor.type in SAMSUNG_HRM_RAW_TYPES) {
-                SensorManager.SENSOR_DELAY_FASTEST
-            } else {
+        for (sensor in toRegister) {
+            val delay = if (sensor.type == Sensor.TYPE_HEART_RATE || sensor.type == Sensor.TYPE_HEART_BEAT) {
                 SensorManager.SENSOR_DELAY_NORMAL
+            } else {
+                SensorManager.SENSOR_DELAY_FASTEST
             }
             val ok = runCatching {
                 sensorManager.registerListener(this, sensor, delay)
@@ -98,6 +123,7 @@ class HardwareHeartRateEngine(
             sensorManager.unregisterListener(this)
             activeSensors = emptyList()
         }
+        primaryOpticalSensorType = null
         onUpdate = null
     }
 
@@ -126,21 +152,19 @@ class HardwareHeartRateEngine(
                 onUpdate?.invoke(snap, msg)
             }
 
-            sensor.type in SAMSUNG_HRM_RAW_TYPES ||
-                sensor.name.lowercase().contains("hrm") -> {
-                // Samsung raw HRM emits optical channel intensities in values[0..n]
+            sensor.type == primaryOpticalSensorType -> {
                 val rawVal = event.values.firstOrNull()?.toDouble() ?: return
-                val contact = rawVal > 100.0 && lastAccuracy != SensorManager.SENSOR_STATUS_NO_CONTACT
+                val contact = rawVal > 0.0 && lastAccuracy != SensorManager.SENSOR_STATUS_NO_CONTACT
                 val snap = processor.addOpticalSample(
                     timestampMs = nowMs,
                     intensity = rawVal,
                     fingerPresent = contact,
-                    invertForAbsorption = false
+                    invertForAbsorption = true
                 )
                 val msg = if (!contact) {
                     "Parmağınızı arka nabız sensörüne hafifçe koyun"
                 } else {
-                    "Ham HRM sinyali okunuyor..."
+                    "${sensor.name} ile ölçülüyor..."
                 }
                 onUpdate?.invoke(snap, msg)
             }
@@ -158,7 +182,17 @@ class HardwareHeartRateEngine(
     }
 
     companion object {
-        // Common Samsung vendor-specific HRM sensor type IDs (Galaxy S5 - S10+)
+        // Priority order for Samsung/MAX86915 optical HRM channels:
+        // RED (65572) lights the visible red LED; IR (65571) & GREEN (65573) are great fallbacks.
+        private val SAMSUNG_HRM_OPTICAL_PRIORITY = listOf(
+            65572, // com.samsung.sensor.hrm_led_red
+            65571, // com.samsung.sensor.hrm_led_ir
+            65573, // com.samsung.sensor.hrm_led_green
+            65574, // com.samsung.sensor.hrm_led_blue
+            65562, // Samsung HRM raw
+            65561, // com.samsung.sensor.bio
+            65563
+        )
         private val SAMSUNG_HRM_RAW_TYPES = setOf(65561, 65562, 65563)
 
         fun grantPermissionsViaRoot(packageName: String): Pair<Boolean, String> {
