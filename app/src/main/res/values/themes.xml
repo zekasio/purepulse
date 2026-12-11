@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.PurePulse" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#FF090B10</item>
+        <item name="android:navigationBarColor">#FF090B10</item>
+        <item name="android:windowBackground">#FF090B10</item>
+    </style>
+</resources>
