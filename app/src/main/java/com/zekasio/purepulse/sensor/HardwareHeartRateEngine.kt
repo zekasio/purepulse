@@ -16,18 +16,25 @@ import kotlin.math.roundToInt
 
 /**
  * Interfaces with dedicated heart rate hardware (Samsung Galaxy S10+ rear HRM,
- * MAX86915 optical sensors, standard Android TYPE_HEART_RATE / TYPE_HEART_BEAT).
+ * MAX86915 multi-wavelength optical sensors IR/Red/Green/Blue, and standard
+ * Android TYPE_HEART_RATE / TYPE_HEART_BEAT).
  */
 class HardwareHeartRateEngine(
     private val context: Context,
     private val processor: PulseSignalProcessor
 ) : SensorEventListener {
 
+    private data class ChannelSample(val timestampMs: Long, val value: Double)
+
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private var onUpdate: ((ProcessorSnapshot, String) -> Unit)? = null
     private var activeSensors: List<Sensor> = emptyList()
     private var primaryOpticalSensorType: Int? = null
     private var lastAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
+
+    // Per-channel DC baseline buffers so IR, Red, Green, and Blue can run together without mixing DC offsets
+    private val channelHistory = mutableMapOf<Int, ArrayDeque<ChannelSample>>()
+    private val latestChannelAc = mutableMapOf<Int, Double>()
 
     fun hasBodySensorsPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
@@ -78,27 +85,23 @@ class HardwareHeartRateEngine(
 
         this.onUpdate = onUpdate
         this.lastAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
+        channelHistory.clear()
+        latestChannelAc.clear()
 
         val toRegister = mutableListOf<Sensor>()
-
-        // Standard Android heart sensors
         sensors.firstOrNull { it.type == Sensor.TYPE_HEART_RATE }?.let { toRegister.add(it) }
         sensors.firstOrNull { it.type == Sensor.TYPE_HEART_BEAT }?.let { toRegister.add(it) }
 
-        // Pick ONE primary optical PPG channel so multiple LEDs don't mix baselines
+        // Register all available optical HRM wavelengths (IR, Red, Green, Blue)
         val opticalCandidates = sensors.filter {
             it.type != Sensor.TYPE_HEART_RATE && it.type != Sensor.TYPE_HEART_BEAT
         }
-        val chosenOptical = SAMSUNG_HRM_OPTICAL_PRIORITY
+        toRegister.addAll(opticalCandidates)
+
+        val chosenPrimary = SAMSUNG_HRM_OPTICAL_PRIORITY
             .firstNotNullOfOrNull { prioType -> opticalCandidates.firstOrNull { it.type == prioType } }
             ?: opticalCandidates.firstOrNull()
-
-        if (chosenOptical != null) {
-            primaryOpticalSensorType = chosenOptical.type
-            toRegister.add(chosenOptical)
-        } else {
-            primaryOpticalSensorType = null
-        }
+        primaryOpticalSensorType = chosenPrimary?.type
 
         val registered = mutableListOf<Sensor>()
         for (sensor in toRegister) {
@@ -115,6 +118,13 @@ class HardwareHeartRateEngine(
             }
         }
         activeSensors = registered
+
+        // Fallback if chosen primary failed to register while another optical sensor succeeded
+        if (primaryOpticalSensorType != null && registered.none { it.type == primaryOpticalSensorType }) {
+            primaryOpticalSensorType = registered
+                .firstOrNull { it.type != Sensor.TYPE_HEART_RATE && it.type != Sensor.TYPE_HEART_BEAT }
+                ?.type
+        }
         return registered.isNotEmpty()
     }
 
@@ -123,6 +133,8 @@ class HardwareHeartRateEngine(
             sensorManager.unregisterListener(this)
             activeSensors = emptyList()
         }
+        channelHistory.clear()
+        latestChannelAc.clear()
         primaryOpticalSensorType = null
         onUpdate = null
     }
@@ -152,23 +164,53 @@ class HardwareHeartRateEngine(
                 onUpdate?.invoke(snap, msg)
             }
 
-            sensor.type == primaryOpticalSensorType -> {
+            else -> {
                 val rawVal = event.values.firstOrNull()?.toDouble() ?: return
                 val contact = rawVal > 0.0 && lastAccuracy != SensorManager.SENSOR_STATUS_NO_CONTACT
-                val snap = processor.addOpticalSample(
-                    timestampMs = nowMs,
-                    intensity = rawVal,
-                    fingerPresent = contact,
-                    invertForAbsorption = true
-                )
-                val msg = if (!contact) {
-                    "Parmağınızı arka nabız sensörüne hafifçe koyun"
+
+                if (contact) {
+                    val acNorm = updateChannelAc(sensor.type, nowMs, rawVal)
+                    latestChannelAc[sensor.type] = acNorm
                 } else {
-                    "${sensor.name} ile ölçülüyor..."
+                    latestChannelAc.remove(sensor.type)
                 }
-                onUpdate?.invoke(snap, msg)
+
+                // Drive the processor at the primary optical channel's cadence, fusing all active wavelengths
+                if (sensor.type == primaryOpticalSensorType) {
+                    val fusedAc = if (latestChannelAc.isNotEmpty()) {
+                        latestChannelAc.values.average() * 100.0
+                    } else {
+                        0.0
+                    }
+                    val snap = processor.addDetrendedSample(
+                        timestampMs = nowMs,
+                        acValue = fusedAc,
+                        fingerPresent = contact
+                    )
+                    val channelCount = latestChannelAc.size.coerceAtLeast(1)
+                    val msg = if (!contact) {
+                        "Parmağınızı arka nabız sensörüne hafifçe koyun"
+                    } else {
+                        "$channelCount kanallı optik sensörle ölçülüyor..."
+                    }
+                    onUpdate?.invoke(snap, msg)
+                }
             }
         }
+    }
+
+    private fun updateChannelAc(sensorType: Int, nowMs: Long, rawVal: Double): Double {
+        val queue = channelHistory.getOrPut(sensorType) { ArrayDeque() }
+        queue.addLast(ChannelSample(nowMs, rawVal))
+        while (queue.isNotEmpty() && nowMs - queue.first().timestampMs > DETREND_WINDOW_MS) {
+            queue.removeFirst()
+        }
+        var sum = 0.0
+        for (item in queue) {
+            sum += item.value
+        }
+        val localMean = (sum / queue.size.coerceAtLeast(1)).coerceAtLeast(1e-3)
+        return -(rawVal - localMean) / localMean
     }
 
     override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) {
@@ -182,15 +224,15 @@ class HardwareHeartRateEngine(
     }
 
     companion object {
-        // Priority order for Samsung/MAX86915 optical HRM channels:
-        // RED (65572) lights the visible red LED; IR (65571) & GREEN (65573) are great fallbacks.
+        private const val DETREND_WINDOW_MS = 750L
+
         private val SAMSUNG_HRM_OPTICAL_PRIORITY = listOf(
             65572, // com.samsung.sensor.hrm_led_red
             65571, // com.samsung.sensor.hrm_led_ir
             65573, // com.samsung.sensor.hrm_led_green
             65574, // com.samsung.sensor.hrm_led_blue
-            65562, // Samsung HRM raw
-            65561, // com.samsung.sensor.bio
+            65562,
+            65561,
             65563
         )
         private val SAMSUNG_HRM_RAW_TYPES = setOf(65561, 65562, 65563)

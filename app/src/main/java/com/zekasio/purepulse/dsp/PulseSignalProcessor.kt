@@ -108,6 +108,38 @@ class PulseSignalProcessor {
     }
 
     /**
+     * Feed an already-detrended AC sample (e.g., fused multi-wavelength PPG from IR/Red/Green/Blue).
+     */
+    @Synchronized
+    fun addDetrendedSample(
+        timestampMs: Long,
+        acValue: Double,
+        fingerPresent: Boolean
+    ): ProcessorSnapshot {
+        if (!fingerPresent) {
+            lastSignalQuality = SignalQuality.NO_FINGER
+            return snapshot()
+        }
+
+        hasTrueBeatSource = true
+        val prev1 = filteredSamples.lastOrNull()?.value ?: acValue
+        val prev2 = if (filteredSamples.size >= 2) {
+            filteredSamples.elementAt(filteredSamples.size - 2).value
+        } else {
+            prev1
+        }
+        val smoothed = 0.25 * prev2 + 0.50 * prev1 + 0.25 * acValue
+
+        filteredSamples.addLast(FilteredSample(timestampMs, smoothed))
+        while (filteredSamples.isNotEmpty() && timestampMs - filteredSamples.first().timestampMs > maxRawWindowMs) {
+            filteredSamples.removeFirst()
+        }
+
+        updateSignalQualityAndDetectPeak()
+        return snapshot()
+    }
+
+    /**
      * Feed hardware beat event timestamp (e.g. Sensor.TYPE_HEART_BEAT).
      */
     @Synchronized
